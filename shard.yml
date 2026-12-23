@@ -1,0 +1,14 @@
+name: trigram
+version: 0.1.0
+
+authors:
+  - Stephen Belanger
+
+description: |
+  Pure-Crystal, zero-dependency adaptive trigram skip-index (8 KiB..128 KiB
+  power-of-2 bitset) with FNV-1a + SplitMix64 double hashing, zero-allocation
+  ASCII fast path with Unicode case-folding, precomputed query hashes, bitset
+  merging, and compact binary serialization.
+
+crystal: '>= 1.22.0'
+license: MIT
