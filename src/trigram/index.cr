@@ -57,16 +57,26 @@ module Trigram
     end
 
     def merge!(other : Index) : self
-      if @bits.size != other.bits.size
-        raise ArgumentError.new("TrigramIndex size mismatch: #{@bits.size} vs #{other.bits.size}")
+      n = @bits.size
+      if n != other.bits.size
+        raise ArgumentError.new("TrigramIndex size mismatch: #{n} vs #{other.bits.size}")
       end
       dst = @bits.to_unsafe
       src = other.bits.to_unsafe
-      n = @bits.size
+      return self if dst == src
+
+      # Power-of-2 size >= 64 bytes guarantees n is a multiple of 64 bytes (8 UInt64 words).
+      # 64-bit word OR loop autovectorizes to 128-bit NEON / SSE2 / AVX2 bitwise OR.
+      dst64 = dst.as(Pointer(UInt64))
+      src64 = src.as(Pointer(UInt64))
+      words = n >> 3
       i = 0
-      while i < n
-        dst[i] |= src[i]
-        i += 1
+      while i < words
+        dst64[i] |= src64[i]
+        dst64[i + 1] |= src64[i + 1]
+        dst64[i + 2] |= src64[i + 2]
+        dst64[i + 3] |= src64[i + 3]
+        i += 4
       end
       self
     end
@@ -76,7 +86,12 @@ module Trigram
     end
 
     def add_text(text : String) : Nil
-      add_utf8_ptr(text.to_unsafe, text.bytesize)
+      if text.ascii_only?
+        add_bytes_ptr(text.to_unsafe, text.bytesize)
+      else
+        lower = text.downcase
+        add_bytes_ptr(lower.to_unsafe, lower.bytesize)
+      end
     end
 
     def add_bytes(bytes : Bytes) : Nil
@@ -88,16 +103,7 @@ module Trigram
     @[AlwaysInline]
     def add_utf8_ptr(ptr : Pointer(UInt8), size : Int32) : Nil
       return if size <= 0
-      has_non_ascii = false
-      i = 0
-      while i < size
-        if ptr[i] >= 0x80_u8
-          has_non_ascii = true
-          break
-        end
-        i += 1
-      end
-      if has_non_ascii
+      if Index.has_non_ascii_ptr?(ptr, size)
         lower = String.new(Bytes.new(ptr, size)).downcase
         add_bytes_ptr(lower.to_unsafe, lower.bytesize)
       else
@@ -108,34 +114,88 @@ module Trigram
 
     def add_bytes_ptr(ptr : Pointer(UInt8), size : Int32) : Nil
       return if size < 3
-      bits_ptr = @bits.to_unsafe
       mask = @bit_mask
-      b0 = ascii_lower(ptr[0])
-      b1 = ascii_lower(ptr[1])
-      i = 2
-      while i < size
-        b2 = ascii_lower(ptr[i])
-        h1 = Index.fnv1a_trigram(b0, b1, b2)
-        h2 = Index.splitmix64(h1)
-        p1 = (h1 & mask).to_i32
-        p2 = (h2 & mask).to_i32
-        bits_ptr[p1 >> 3] |= (1_u8 << (p1 & 7))
-        bits_ptr[p2 >> 3] |= (1_u8 << (p2 & 7))
-        b0 = b1
-        b1 = b2
-        i += 1
-      end
+      {% if flag?(:big_endian) %}
+        bits_ptr = @bits.to_unsafe
+        b0 = ascii_lower(ptr[0])
+        b1 = ascii_lower(ptr[1])
+        i = 2
+        while i < size
+          b2 = ascii_lower(ptr[i])
+          h1 = Index.fnv1a_trigram(b0, b1, b2)
+          h2 = Index.splitmix64(h1)
+          p1 = (h1 & mask).to_i32!
+          p2 = (h2 & mask).to_i32!
+          bits_ptr[p1 >> 3] |= (1_u8 << (p1 & 7))
+          bits_ptr[p2 >> 3] |= (1_u8 << (p2 & 7))
+          b0 = b1
+          b1 = b2
+          i += 1
+        end
+      {% else %}
+        bits64 = @bits.to_unsafe.as(Pointer(UInt64))
+        b0 = ascii_lower(ptr[0])
+        b1 = ascii_lower(ptr[1])
+        i = 2
+        # Unroll by 4 to overlap independent FNV-1a + SplitMix64 hash pipelines
+        limit4 = size - 3
+        while i < limit4
+          b2 = ascii_lower(ptr[i])
+          b3 = ascii_lower(ptr[i + 1])
+          b4 = ascii_lower(ptr[i + 2])
+          b5 = ascii_lower(ptr[i + 3])
+
+          h1a = Index.fnv1a_trigram(b0, b1, b2)
+          h1b = Index.fnv1a_trigram(b1, b2, b3)
+          h1c = Index.fnv1a_trigram(b2, b3, b4)
+          h1d = Index.fnv1a_trigram(b3, b4, b5)
+
+          h2a = Index.splitmix64(h1a)
+          h2b = Index.splitmix64(h1b)
+          h2c = Index.splitmix64(h1c)
+          h2d = Index.splitmix64(h1d)
+
+          p1a = h1a & mask; p2a = h2a & mask
+          p1b = h1b & mask; p2b = h2b & mask
+          p1c = h1c & mask; p2c = h2c & mask
+          p1d = h1d & mask; p2d = h2d & mask
+
+          bits64[p1a >> 6] |= (1_u64 << (p1a & 63_u64))
+          bits64[p2a >> 6] |= (1_u64 << (p2a & 63_u64))
+          bits64[p1b >> 6] |= (1_u64 << (p1b & 63_u64))
+          bits64[p2b >> 6] |= (1_u64 << (p2b & 63_u64))
+          bits64[p1c >> 6] |= (1_u64 << (p1c & 63_u64))
+          bits64[p2c >> 6] |= (1_u64 << (p2c & 63_u64))
+          bits64[p1d >> 6] |= (1_u64 << (p1d & 63_u64))
+          bits64[p2d >> 6] |= (1_u64 << (p2d & 63_u64))
+
+          b0 = b4
+          b1 = b5
+          i += 4
+        end
+        while i < size
+          b2 = ascii_lower(ptr[i])
+          h1 = Index.fnv1a_trigram(b0, b1, b2)
+          h2 = Index.splitmix64(h1)
+          p1 = h1 & mask
+          p2 = h2 & mask
+          bits64[p1 >> 6] |= (1_u64 << (p1 & 63_u64))
+          bits64[p2 >> 6] |= (1_u64 << (p2 & 63_u64))
+          b0 = b1
+          b1 = b2
+          i += 1
+        end
+      {% end %}
     end
 
     # Precomputes `{h1, h2}` double-hash pairs for all trigrams in `substring`
     # so the same probe can be evaluated against many indexes without re-hashing.
     def self.precompute_hashes(substring : String) : Array({UInt64, UInt64})
-      source = has_non_ascii?(substring) ? substring.downcase : substring
-      bytes = source.to_slice
-      size = bytes.size
+      source = substring.ascii_only? ? substring : substring.downcase
+      size = source.bytesize
       return [] of {UInt64, UInt64} if size < 3
       out = Array({UInt64, UInt64}).new(size - 2)
-      ptr = bytes.to_unsafe
+      ptr = source.to_unsafe
       b0 = ascii_lower_byte(ptr[0])
       b1 = ascii_lower_byte(ptr[1])
       i = 2
@@ -153,45 +213,75 @@ module Trigram
 
     @[AlwaysInline]
     def might_contain_hashes?(hashes : Array({UInt64, UInt64})) : Bool
-      return true if hashes.empty?
-      bits_ptr = @bits.to_unsafe
-      mask = @bit_mask
-      i = 0
       len = hashes.size
-      while i < len
-        h1, h2 = hashes[i]
-        p1 = (h1 & mask).to_i32
-        return false if (bits_ptr[p1 >> 3] & (1_u8 << (p1 & 7))) == 0_u8
-        p2 = (h2 & mask).to_i32
-        return false if (bits_ptr[p2 >> 3] & (1_u8 << (p2 & 7))) == 0_u8
-        i += 1
-      end
+      return true if len == 0
+      hptr = hashes.to_unsafe
+      mask = @bit_mask
+      {% if flag?(:big_endian) %}
+        bits_ptr = @bits.to_unsafe
+        i = 0
+        while i < len
+          h1, h2 = hptr[i]
+          p1 = (h1 & mask).to_i32!
+          return false if (bits_ptr[p1 >> 3] & (1_u8 << (p1 & 7))) == 0_u8
+          p2 = (h2 & mask).to_i32!
+          return false if (bits_ptr[p2 >> 3] & (1_u8 << (p2 & 7))) == 0_u8
+          i += 1
+        end
+      {% else %}
+        bits64 = @bits.to_unsafe.as(Pointer(UInt64))
+        i = 0
+        while i < len
+          h1, h2 = hptr[i]
+          p1 = h1 & mask
+          p2 = h2 & mask
+          return false if (((bits64[p1 >> 6] >> (p1 & 63_u64)) & (bits64[p2 >> 6] >> (p2 & 63_u64))) & 1_u64) == 0_u64
+          i += 1
+        end
+      {% end %}
       true
     end
 
     def might_contain?(substring : String) : Bool
-      source = Index.has_non_ascii?(substring) ? substring.downcase : substring
-      bytes = source.to_slice
-      size = bytes.size
+      source = substring.ascii_only? ? substring : substring.downcase
+      size = source.bytesize
       return true if size < 3
-      bits_ptr = @bits.to_unsafe
       mask = @bit_mask
-      ptr = bytes.to_unsafe
-      b0 = ascii_lower(ptr[0])
-      b1 = ascii_lower(ptr[1])
-      i = 2
-      while i < size
-        b2 = ascii_lower(ptr[i])
-        h1 = Index.fnv1a_trigram(b0, b1, b2)
-        h2 = Index.splitmix64(h1)
-        p1 = (h1 & mask).to_i32
-        return false if (bits_ptr[p1 >> 3] & (1_u8 << (p1 & 7))) == 0_u8
-        p2 = (h2 & mask).to_i32
-        return false if (bits_ptr[p2 >> 3] & (1_u8 << (p2 & 7))) == 0_u8
-        b0 = b1
-        b1 = b2
-        i += 1
-      end
+      ptr = source.to_unsafe
+      {% if flag?(:big_endian) %}
+        bits_ptr = @bits.to_unsafe
+        b0 = ascii_lower(ptr[0])
+        b1 = ascii_lower(ptr[1])
+        i = 2
+        while i < size
+          b2 = ascii_lower(ptr[i])
+          h1 = Index.fnv1a_trigram(b0, b1, b2)
+          h2 = Index.splitmix64(h1)
+          p1 = (h1 & mask).to_i32!
+          return false if (bits_ptr[p1 >> 3] & (1_u8 << (p1 & 7))) == 0_u8
+          p2 = (h2 & mask).to_i32!
+          return false if (bits_ptr[p2 >> 3] & (1_u8 << (p2 & 7))) == 0_u8
+          b0 = b1
+          b1 = b2
+          i += 1
+        end
+      {% else %}
+        bits64 = @bits.to_unsafe.as(Pointer(UInt64))
+        b0 = ascii_lower(ptr[0])
+        b1 = ascii_lower(ptr[1])
+        i = 2
+        while i < size
+          b2 = ascii_lower(ptr[i])
+          h1 = Index.fnv1a_trigram(b0, b1, b2)
+          h2 = Index.splitmix64(h1)
+          p1 = h1 & mask
+          p2 = h2 & mask
+          return false if (((bits64[p1 >> 6] >> (p1 & 63_u64)) & (bits64[p2 >> 6] >> (p2 & 63_u64))) & 1_u64) == 0_u64
+          b0 = b1
+          b1 = b2
+          i += 1
+        end
+      {% end %}
       true
     end
 
@@ -201,9 +291,16 @@ module Trigram
     end
 
     def to_bytes : Bytes
-      io = IO::Memory.new(4 + @bits.size)
-      write_to(io)
-      io.to_slice
+      n = @bits.size
+      buf = Bytes.new(4 + n)
+      ptr = buf.to_unsafe
+      {% if flag?(:big_endian) %}
+        IO::ByteFormat::LittleEndian.encode(n.to_u32, buf[0, 4])
+      {% else %}
+        ptr.as(Pointer(UInt32)).value = n.to_u32
+      {% end %}
+      (ptr + 4).copy_from(@bits.to_unsafe, n)
+      buf
     end
 
     def self.read_from(io : IO) : Index
@@ -225,20 +322,46 @@ module Trigram
       new(bits)
     end
 
+    # Zero-copy deserialization directly validating and slicing the backing buffer.
     def self.from_bytes(bytes : Bytes) : Index
-      read_from(IO::Memory.new(bytes, writable: false))
+      if bytes.size < 4
+        raise Error.new("Unexpected EOF reading TrigramIndex length")
+      end
+      ptr = bytes.to_unsafe
+      byte_len_u = {% if flag?(:big_endian) %}
+                     IO::ByteFormat::LittleEndian.decode(UInt32, bytes[0, 4])
+                   {% else %}
+                     ptr.as(Pointer(UInt32)).value
+                   {% end %}
+      if byte_len_u < MIN_BYTE_COUNT.to_u32 || byte_len_u > MAX_BYTE_COUNT.to_u32 || (byte_len_u & (byte_len_u - 1_u32)) != 0_u32
+        raise Error.new("Corrupted TrigramIndex byte length: #{byte_len_u}")
+      end
+      byte_len = byte_len_u.to_i32
+      if bytes.size - 4 < byte_len
+        raise Error.new("Unexpected EOF reading TrigramIndex bitmap (#{byte_len} bytes expected)")
+      end
+      new(bytes[4, byte_len])
     end
 
     @[AlwaysInline]
-    protected def self.has_non_ascii?(str : String) : Bool
-      ptr = str.to_unsafe
-      size = str.bytesize
+    protected def self.has_non_ascii_ptr?(ptr : Pointer(UInt8), size : Int32) : Bool
       i = 0
+      while i + 8 <= size
+        if ((ptr + i).as(Pointer(UInt64)).value & 0x8080_8080_8080_8080_u64) != 0_u64
+          return true
+        end
+        i += 8
+      end
       while i < size
         return true if ptr[i] >= 0x80_u8
         i += 1
       end
       false
+    end
+
+    @[AlwaysInline]
+    protected def self.has_non_ascii?(str : String) : Bool
+      !str.ascii_only?
     end
 
     @[AlwaysInline]
@@ -263,12 +386,12 @@ module Trigram
 
     @[AlwaysInline]
     private def self.ascii_lower_byte(b : UInt8) : UInt8
-      (b >= 65_u8 && b <= 90_u8) ? (b + 32_u8) : b
+      (b &- 65_u8) <= 25_u8 ? (b | 32_u8) : b
     end
 
     @[AlwaysInline]
     private def ascii_lower(b : UInt8) : UInt8
-      (b >= 65_u8 && b <= 90_u8) ? (b + 32_u8) : b
+      (b &- 65_u8) <= 25_u8 ? (b | 32_u8) : b
     end
   end
 end
