@@ -2,7 +2,7 @@ require "./spec_helper"
 
 describe Trigram::Index do
   it "exposes VERSION and TrigramIndex alias" do
-    Trigram::VERSION.should eq("0.1.0")
+    Trigram::VERSION.should eq("1.0.0")
     Trigram::TrigramIndex.should eq(Trigram::Index)
     idx = Trigram::TrigramIndex.new
     idx.byte_size.should eq(Trigram::Index::BYTE_COUNT)
