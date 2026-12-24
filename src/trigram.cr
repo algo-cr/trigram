@@ -13,7 +13,7 @@ require "./trigram/index"
 # ```
 module Trigram
   # Current shard version.
-  VERSION = "0.1.0"
+  VERSION = "1.0.0"
 
   # Ergonomic alias for `Trigram::Index`.
   alias TrigramIndex = Index
