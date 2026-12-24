@@ -18,7 +18,7 @@ Add this to your application's `shard.yml`:
 dependencies:
   trigram:
     github: algo-cr/trigram
-    branch: main
+    version: ~> 1.0.0
 ```
 
 Zero third-party shard dependencies — uses Crystal stdlib only.
