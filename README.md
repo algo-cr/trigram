@@ -53,3 +53,7 @@ crystal spec -Dexecution_context
 crystal run --release -Dexecution_context bench/benchmark.cr
 crystal run --release -Dexecution_context bench/benchmark.cr -- --json
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

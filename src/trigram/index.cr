@@ -6,17 +6,40 @@ module Trigram
   # Adaptive power-of-2 bitset (8 KiB .. 128 KiB) indexing lowercase 3-byte
   # trigrams with FNV-1a 64-bit + SplitMix64 double hashing for fast substring,
   # `LIKE`, and skip-index filtering with zero false negatives.
+  #
+  # ```
+  # idx = Trigram::Index.for_rows(1_000)
+  # idx.add_text("Connection Reset By Peer in Café-ÜBER")
+  # idx.might_contain?("reset by peer") # => true
+  # idx.might_contain?("café-über")     # => true
+  # idx.might_contain?("deadlock")      # => false
+  #
+  # hashes = Trigram::Index.precompute_hashes("TIMEOUT")
+  # idx.might_contain_hashes?(hashes) # => false
+  # ```
   class Index
-    BIT_COUNT      = 65_536 # default 8 KiB
-    BYTE_COUNT     = BIT_COUNT // 8
-    MIN_BYTE_COUNT =         64
-    MAX_BYTE_COUNT =    131_072 # 128 KiB (1 Mbit)
-    BIT_MASK       = 0xFFFF_u64
+    # Default bitset width in bits (64 Kbit = 8 KiB).
+    BIT_COUNT = 65_536 # default 8 KiB
+
+    # Default bitset size in bytes (8 KiB).
+    BYTE_COUNT = BIT_COUNT // 8
+
+    # Minimum permitted bitset size in bytes (64 bytes = 512 bits).
+    MIN_BYTE_COUNT = 64
+
+    # Maximum permitted bitset size in bytes (128 KiB = 1 Mbit).
+    MAX_BYTE_COUNT = 131_072 # 128 KiB (1 Mbit)
+
+    # Bitmask corresponding to the default `BIT_COUNT` (`BIT_COUNT - 1`).
+    BIT_MASK = 0xFFFF_u64
 
     private FNV_OFFSET_BASIS = 0xcbf29ce484222325_u64
     private FNV_PRIME        = 0x00000100000001b3_u64
 
+    # Underlying raw bitset buffer.
     getter bits : Bytes
+
+    # Number of bits in the index (`bits.size * 8`).
     getter bit_count : Int32
     @bit_mask : UInt64
 
@@ -38,6 +61,9 @@ module Trigram
       new(Bytes.new(byte_len, 0_u8))
     end
 
+    # Creates a new `Index` backed by *bits* (defaulting to an empty 8 KiB
+    # buffer). Raises `ArgumentError` if `bits.size` is smaller than
+    # `MIN_BYTE_COUNT` or is not a power of 2.
     def initialize(@bits : Bytes = Bytes.new(BYTE_COUNT, 0_u8))
       sz = @bits.size
       if sz < MIN_BYTE_COUNT || (sz & (sz - 1)) != 0
@@ -52,10 +78,13 @@ module Trigram
       @bits.size
     end
 
+    # Resets all bits in the index to zero.
     def clear : Nil
       @bits.fill(0_u8)
     end
 
+    # Merges *other* into `self` in-place via bitwise OR and returns `self`.
+    # Raises `ArgumentError` if the two indexes have different byte sizes.
     def merge!(other : Index) : self
       n = @bits.size
       if n != other.bits.size
@@ -81,10 +110,14 @@ module Trigram
       self
     end
 
+    # Returns `true` if *other* has an identical underlying bitset.
     def ==(other : self) : Bool
       @bits == other.bits
     end
 
+    # Indexes all case-folded 3-byte trigrams from UTF-8 *text*.
+    # Uses a zero-allocation fast path when *text* is ASCII-only, falling back
+    # to full Unicode `.downcase` otherwise.
     def add_text(text : String) : Nil
       if text.ascii_only?
         add_bytes_ptr(text.to_unsafe, text.bytesize)
@@ -94,12 +127,14 @@ module Trigram
       end
     end
 
+    # Indexes all 3-byte trigrams from *bytes* with ASCII case folding.
     def add_bytes(bytes : Bytes) : Nil
       add_bytes_ptr(bytes.to_unsafe, bytes.size)
     end
 
-    # Zero-allocation ASCII fast path for UTF-8 text; falls back to full Unicode
-    # `.downcase` only if a non-ASCII byte (>= 0x80) is encountered.
+    # Zero-allocation ASCII fast path for raw UTF-8 pointer *ptr* of length
+    # *size*; falls back to full Unicode `.downcase` only if a non-ASCII byte
+    # (`>= 0x80`) is encountered.
     @[AlwaysInline]
     def add_utf8_ptr(ptr : Pointer(UInt8), size : Int32) : Nil
       return if size <= 0
@@ -112,6 +147,8 @@ module Trigram
       end
     end
 
+    # Indexes all 3-byte trigrams from raw byte pointer *ptr* of length *size*
+    # with inline ASCII lowercasing. Inputs shorter than 3 bytes are no-ops.
     def add_bytes_ptr(ptr : Pointer(UInt8), size : Int32) : Nil
       return if size < 3
       mask = @bit_mask
@@ -211,6 +248,9 @@ module Trigram
       out
     end
 
+    # Probes the index using precomputed `{h1, h2}` pairs from
+    # `.precompute_hashes`. Returns `false` if any trigram is definitely absent,
+    # or `true` if all trigrams may be present (or when *hashes* is empty).
     @[AlwaysInline]
     def might_contain_hashes?(hashes : Array({UInt64, UInt64})) : Bool
       len = hashes.size
@@ -242,6 +282,9 @@ module Trigram
       true
     end
 
+    # Returns `false` if *substring* (matched case-insensitively) is definitely
+    # absent from the indexed text, or `true` if it may be present. Strings
+    # shorter than 3 bytes always return `true`.
     def might_contain?(substring : String) : Bool
       source = substring.ascii_only? ? substring : substring.downcase
       size = source.bytesize
@@ -285,11 +328,15 @@ module Trigram
       true
     end
 
+    # Writes the index to *io* as a 4-byte little-endian byte-length prefix
+    # followed by the raw bitset bytes.
     def write_to(io : IO) : Nil
       io.write_bytes(@bits.size.to_u32, IO::ByteFormat::LittleEndian)
       io.write(@bits)
     end
 
+    # Serializes the index into a `Bytes` buffer containing a 4-byte
+    # little-endian byte-length prefix followed by the raw bitset bytes.
     def to_bytes : Bytes
       n = @bits.size
       buf = Bytes.new(4 + n)
@@ -303,6 +350,9 @@ module Trigram
       buf
     end
 
+    # Reads and validates a serialized `Index` from *io* written by `#write_to`.
+    # Raises `Trigram::Error` on truncated streams or invalid/non-power-of-2
+    # bitset lengths.
     def self.read_from(io : IO) : Index
       byte_len_u = begin
         io.read_bytes(UInt32, IO::ByteFormat::LittleEndian)
@@ -322,7 +372,8 @@ module Trigram
       new(bits)
     end
 
-    # Zero-copy deserialization directly validating and slicing the backing buffer.
+    # Zero-copy deserialization directly validating and slicing *bytes* produced
+    # by `#to_bytes`. Raises `Trigram::Error` on truncated or invalid payloads.
     def self.from_bytes(bytes : Bytes) : Index
       if bytes.size < 4
         raise Error.new("Unexpected EOF reading TrigramIndex length")
@@ -343,6 +394,7 @@ module Trigram
       new(bytes[4, byte_len])
     end
 
+    # :nodoc:
     @[AlwaysInline]
     protected def self.has_non_ascii_ptr?(ptr : Pointer(UInt8), size : Int32) : Bool
       i = 0
@@ -359,11 +411,13 @@ module Trigram
       false
     end
 
+    # :nodoc:
     @[AlwaysInline]
     protected def self.has_non_ascii?(str : String) : Bool
       !str.ascii_only?
     end
 
+    # :nodoc:
     @[AlwaysInline]
     protected def self.fnv1a_trigram(b0 : UInt8, b1 : UInt8, b2 : UInt8) : UInt64
       h = FNV_OFFSET_BASIS
@@ -376,6 +430,7 @@ module Trigram
       h
     end
 
+    # :nodoc:
     @[AlwaysInline]
     protected def self.splitmix64(x : UInt64) : UInt64
       z = x &+ 0x9e3779b97f4a7c15_u64
